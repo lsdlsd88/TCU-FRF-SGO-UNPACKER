@@ -283,6 +283,101 @@ def lzz22(data: bytes, uncompressed_size: int) -> bytes:
     return bytes(out)
 
 
+# Placement anchors: strings whose absolute address is known from real full
+# reads. Used to place decoded blocks whose names/offsets aren't in a layout.
+# (family, device image size, ((needle, absolute address), ...))
+PLACEMENT_ANCHORS = (
+    ("dq200mqb", 0x280000, (
+        (b"EV_TCMDQ200022", 0x5702A),
+        (b"DQ200G2_V01P00P00", 0x9D7D4),
+    )),
+)
+
+
+def extract_odx_method11(odx_bytes: bytes):
+    """Method-11 container, decoded by content rather than by block names.
+
+    Pick the substitution table and decompressor (LZSS10 or LZZ) that decode
+    every FLASH_DATA block to its declared UNCOMPRESSED-SIZE with a real TCU
+    marker present. Then place each block at the address that makes one of its
+    anchor strings land on the known absolute address; blocks whose anchors
+    disagree or whose type is ERASE_PROGRAMMING_ROUTINE are not placed.
+    """
+    root = ET.fromstring(odx_bytes)
+    mem = root.find("./FLASH/ECU-MEMS/ECU-MEM/MEM")
+    flashdatas = {fd.get("ID"): fd for fd in
+                  mem.findall("./FLASHDATAS/FLASHDATA")}
+    data = []
+    for datablock in mem.findall("./DATABLOCKS/DATABLOCK"):
+        if (datablock.get("TYPE") or "").upper() == "ERASE_PROGRAMMING_ROUTINE":
+            continue
+        size = sum(int(seg.findtext("UNCOMPRESSED-SIZE", "0") or 0)
+                   for seg in datablock.findall("./SEGMENTS/SEGMENT"))
+        refs = datablock.findall(".//FLASHDATA-REF")
+        if len(refs) != 1:
+            raise ValueError("method-11 block has %d FLASHDATA refs" % len(refs))
+        ref_id = refs[0].get("ID-REF") or ""
+        name = ref_id.rsplit(".", 1)[-1].replace("FLASHDATA", "DATA")
+        fd = flashdatas.get(ref_id)
+        if fd is None:
+            raise ValueError("%s: no FLASHDATA for %s" % (name, ref_id))
+        method = (fd.findtext("ENCRYPT-COMPRESS-METHOD") or "00").strip().upper()
+        content = (fd.findtext("./DATA") or "").strip()
+        if len(content) <= 2:
+            continue
+        if method != "11":
+            raise ValueError("%s: unsupported method %s" % (name, method))
+        data.append((name, size, binascii.unhexlify(content)))
+    if not data:
+        raise ValueError("no method-11 FLASH_DATA blocks")
+
+    order = sorted(range(len(data)), key=lambda i: len(data[i][2]))
+    for table_name in sgo_tables.TABLES:
+        key = sgo_tables.table(table_name)
+        if len(key) < 256:
+            continue
+        for codec_name, decompress in (("lzss10", lzss10), ("lzz22", lzz22)):
+            plain = {}
+            try:
+                for i in order:
+                    name, size, raw = data[i]
+                    out = decompress(dsg_decrypt(key, raw), size)
+                    if len(out) != size:
+                        raise ValueError("short decompression")
+                    plain[i] = out
+            except (ValueError, IndexError):
+                continue
+            if not any(b"EV_TCM" in p or b"GSG DQ" in p for p in plain.values()):
+                continue
+            for family, image_size, anchors in PLACEMENT_ANCHORS:
+                placed = []
+                good = True
+                for i in order:
+                    name, size, raw = data[i]
+                    out = plain[i]
+                    bases = set()
+                    for needle, address in anchors:
+                        pos = out.find(needle)
+                        while pos >= 0:
+                            base = address - pos
+                            if base >= 0 and base + size <= image_size:
+                                bases.add(base)
+                            pos = out.find(needle, pos + 1)
+                    if len(bases) != 1:
+                        good = False
+                        break
+                    placed.append((name, bases.pop(), size, i))
+                if not good:
+                    continue
+                image = bytearray([0xFF]) * image_size
+                blocks = []
+                for name, offset, size, i in placed:
+                    image[offset:offset + size] = plain[i]
+                    blocks.append((name, offset, size))
+                return bytes(image), sorted(blocks, key=lambda b: b[1]), family
+    raise ValueError("table/decompressor/anchors did not validate")
+
+
 def extract_odx_dq250(odx_bytes: bytes, dsg_key: bytes):
     """Extract DRIVER/ASW/CAL from a DQ250-MQB ODX; returns (image, blocks)."""
     root = ET.fromstring(odx_bytes)
@@ -820,7 +915,15 @@ def extract_odx_auto(odx_bytes: bytes, dsg_key: bytes):
             + ("compressed container has no known block layout" if method_set
                else "plain container has no known block layout"))
 
-    # method 11 / 01: table cipher, try every table and layout we hold.
+    # method 11: first try the content-driven detector (table + decompressor +
+    # anchors chosen from the file itself), then the legacy per-family layouts.
+    if "11" in method_set:
+        try:
+            image, blocks, family = extract_odx_method11(odx_bytes)
+            if accept(image, blocks, family):
+                return image, blocks, family
+        except ValueError:
+            pass
     attempts = [(f"dq200mqb#{i}", (lambda t=table:
                                     extract_odx_dq200mqb(odx_bytes, t)))
                 for i, table in enumerate(dq200_tables)]
